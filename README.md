@@ -1,5 +1,7 @@
 # ua-power-outage-mcp
 
+<!-- mcp-name: io.github.0x0mn1/ua-power-outage-mcp -->
+
 An MCP server that answers "when is my power off?" for Kyiv, Kyiv oblast, Dnipro and Odesa.
 
 **Unofficial.** Not affiliated with or endorsed by DTEK, CEK or Yasno.

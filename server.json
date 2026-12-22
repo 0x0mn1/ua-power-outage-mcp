@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.0x0mn1/ua-power-outage-mcp",
+  "title": "Ukraine Power Outages",
+  "description": "Unofficial MCP server for power outage schedules in Kyiv, Kyiv oblast, Dnipro and Odesa",
+  "repository": {
+    "url": "https://github.com/0x0mn1/ua-power-outage-mcp",
+    "source": "github"
+  },
+  "version": "0.1.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "ua-power-outage-mcp",
+      "version": "0.1.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
