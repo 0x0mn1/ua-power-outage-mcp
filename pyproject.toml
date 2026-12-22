@@ -1,0 +1,24 @@
+[project]
+name = "ua-power-outage-mcp"
+version = "0.1.0"
+description = "Unofficial MCP server for power outage schedules in Kyiv, Kyiv oblast, Dnipro and Odesa"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "0x0mn1" }]
+keywords = ["mcp", "dtek", "yasno", "ukraine", "power-outage", "blackout"]
+dependencies = ["mcp>=1.10,<2", "httpx>=0.27", "tzdata"]
+
+[project.urls]
+Repository = "https://github.com/0x0mn1/ua-power-outage-mcp"
+
+[project.scripts]
+ua-power-outage-mcp = "ua_power_outage_mcp.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"
