@@ -35,7 +35,15 @@ HALVES = {
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 PLACES_FILE = CONFIG_HOME / "dtek-mcp" / "places.json"
 
-mcp = FastMCP("dtek")
+INSTRUCTIONS = """\
+Power outage schedules for Kyiv, Kyiv oblast, Dnipro and Odesa. Which tool to use:
+- The user's own power, or a saved place or group: get_saved_outages (no list_places first)
+- Region and outage group known: get_outages
+- Address in kyiv, dnipro or dnipro-cek: find_group, then get_outages
+- Address in kyiv-region or odesa: ask the user for their group, then get_outages
+"""
+
+mcp = FastMCP("dtek", instructions=INSTRUCTIONS)
 
 
 def load_places() -> dict[str, dict]:
@@ -258,7 +266,8 @@ async def find_group(
     }
 
 
-@mcp.tool()
+# Claude Code defers MCP tools behind a search step unless they are marked like this.
+@mcp.tool(meta={"anthropic/alwaysLoad": True})
 async def get_saved_outages(name: str | None = None) -> dict[str, dict]:
     """Get outages for the user's saved places: one by name, or all of them if name is omitted.
 

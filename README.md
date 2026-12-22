@@ -33,6 +33,16 @@ Most other MCP clients accept this JSON:
 }
 ```
 
+### Optional: skip the tool lookup
+
+Some clients look up a tool's definition before calling it. Claude Code needs no setup:
+`get_saved_outages` is already marked to load upfront. For the others, add this to the `dtek` entry:
+
+| Client | Where | Setting |
+|---|---|---|
+| Antigravity | `mcpServers.dtek` in `~/.gemini/config/mcp_config.json` | `"tools": {"get_saved_outages": {"eager": true}}` |
+| opencode | `mcp.servers.dtek` in your opencode config | `"codemode": false` (exposes all the tools directly) |
+
 ## Use
 
 - "Save Хрещатик 36 in Kyiv as home"

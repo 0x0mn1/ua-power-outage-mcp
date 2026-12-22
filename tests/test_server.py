@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, datetime
 
 import pytest
@@ -80,3 +81,10 @@ def test_places_round_trip(tmp_path, monkeypatch):
     assert list(server.list_places()) == ["дача"]
     with pytest.raises(ValueError):
         server.remove_place("home")
+
+
+def test_agents_are_told_which_tool_to_use():
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+    assert "get_saved_outages" in server.mcp.instructions
+    assert [name for name, tool in tools.items() if tool.meta] == ["get_saved_outages"]
+    assert tools["get_saved_outages"].meta == {"anthropic/alwaysLoad": True}
