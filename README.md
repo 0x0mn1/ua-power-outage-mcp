@@ -9,7 +9,7 @@ An MCP server that answers "when is my power off?" for Kyiv, Kyiv oblast, Dnipro
 Requires [uv](https://docs.astral.sh/uv/). For Claude Code:
 
 ```sh
-claude mcp add -s user dtek -- uvx --from git+https://github.com/0x0mn1/ua-power-outage-mcp ua-power-outage-mcp
+claude mcp add -s user dtek -- uvx ua-power-outage-mcp
 ```
 
 For other MCP clients:
@@ -19,7 +19,7 @@ For other MCP clients:
   "mcpServers": {
     "dtek": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/0x0mn1/ua-power-outage-mcp", "ua-power-outage-mcp"]
+      "args": ["ua-power-outage-mcp"]
     }
   }
 }
