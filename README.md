@@ -8,13 +8,19 @@ An MCP server that answers "when is my power off?" for Kyiv, Kyiv oblast, Dnipro
 
 ## Install
 
-Requires [uv](https://docs.astral.sh/uv/). For Claude Code:
+Requires [uv](https://docs.astral.sh/uv/). These commands add the server for all your projects:
 
-```sh
-claude mcp add -s user dtek -- uvx ua-power-outage-mcp
-```
+| Client | Command |
+|---|---|
+| Claude Code | `claude mcp add -s user dtek -- uvx ua-power-outage-mcp` |
+| Codex | `codex mcp add dtek -- uvx ua-power-outage-mcp` |
+| Antigravity CLI | `agy mcp add dtek uvx ua-power-outage-mcp` |
+| opencode | `opencode mcp add --global dtek -- uvx ua-power-outage-mcp` |
 
-For other MCP clients:
+Restart the client afterwards. If the first start times out while `uvx` downloads the package,
+run `uvx ua-power-outage-mcp </dev/null` once and restart the client again.
+
+Most other MCP clients accept this JSON:
 
 ```json
 {
@@ -57,6 +63,7 @@ For other MCP clients:
 ## Privacy
 
 Saved places stay on your machine in `~/.config/dtek-mcp/places.json`, readable only by you.
+All MCP clients on the machine share this file, and whichever client you use sends the places it reads to its AI provider.
 Looking up an address sends it to Yasno.
 
 ## Develop
