@@ -63,6 +63,14 @@ def test_pick():
         pick(items, "3", "house")
 
 
+def test_select_places_by_name_or_group():
+    places = {"home": {}, "family/mom": {}, "family/dad": {}, "familyfriend": {}}
+    assert list(server.select_places(places, "Family")) == ["family/mom", "family/dad"]
+    assert list(server.select_places(places, "family/mom")) == ["family/mom"]
+    with pytest.raises(ValueError):
+        server.select_places(places, "fam")
+
+
 def test_places_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "PLACES_FILE", tmp_path / "dtek-mcp" / "places.json")
     assert server.list_places() == {}

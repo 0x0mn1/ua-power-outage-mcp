@@ -42,6 +42,15 @@ def load_places() -> dict[str, dict]:
     return json.loads(PLACES_FILE.read_text()) if PLACES_FILE.exists() else {}
 
 
+def select_places(places: dict[str, dict], name: str) -> dict[str, dict]:
+    """Pick the place called `name`, plus every place in the group `name`/..."""
+    key = name.strip().casefold()
+    selected = {k: v for k, v in places.items() if k == key or k.startswith(f"{key}/")}
+    if not selected:
+        raise ValueError(f"No saved place or group {name!r}. Saved: {', '.join(places)}")
+    return selected
+
+
 def store_places(places: dict[str, dict]) -> None:
     PLACES_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp = PLACES_FILE.with_suffix(".tmp")
@@ -253,16 +262,14 @@ async def find_group(
 async def get_saved_outages(name: str | None = None) -> dict[str, dict]:
     """Get outages for the user's saved places: one by name, or all of them if name is omitted.
 
+    A group name such as "family" returns every place saved as "family/...".
     Use this for "when is my power off?". Results have the same format as get_outages.
     """
     places = load_places()
     if not places:
         raise ValueError("No saved places. Add one with save_place.")
     if name is not None:
-        key = name.strip().casefold()
-        if key not in places:
-            raise ValueError(f"No saved place {name!r}. Saved: {', '.join(places)}")
-        places = {key: places[key]}
+        places = select_places(places, name)
     results = {}
     for key, place in places.items():
         try:
@@ -284,6 +291,7 @@ async def save_place(
 ) -> dict:
     """Save a place under a short name such as "home", replacing any place with that name.
 
+    Use "group/name", such as "family/mom", to look up several places together.
     Give either `group`, or `street` and `house` (kyiv, dnipro, dnipro-cek only; see find_group).
     """
     key = name.strip().casefold()

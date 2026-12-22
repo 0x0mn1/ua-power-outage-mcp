@@ -37,11 +37,13 @@ Most other MCP clients accept this JSON:
 
 - "Save Хрещатик 36 in Kyiv as home"
 - "Save dacha: Odesa, group 2.1"
+- "Save Хрещатик 22 in Kyiv as family/mom"
 - "When is my power off?"
+- "Does my family have power?" covers every place saved as `family/...`
 
 | Tool | What it does |
 |---|---|
-| `get_saved_outages` | Schedules for all saved places, or one by name |
+| `get_saved_outages` | Schedules for all saved places, or one place or group by name |
 | `get_outages` | Schedule for a region and group |
 | `find_group` | Address to outage group |
 | `save_place`, `list_places`, `remove_place` | Manage saved places |
