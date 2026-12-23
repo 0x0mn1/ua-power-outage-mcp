@@ -12,13 +12,15 @@ Requires [uv](https://docs.astral.sh/uv/). These commands add the server for all
 
 | Client | Command |
 |---|---|
-| Claude Code | `claude mcp add -s user dtek -- uvx ua-power-outage-mcp` |
-| Codex | `codex mcp add dtek -- uvx ua-power-outage-mcp` |
-| Antigravity CLI | `agy mcp add dtek uvx ua-power-outage-mcp` |
-| opencode | `opencode mcp add --global dtek -- uvx ua-power-outage-mcp` |
+| Claude Code | `claude mcp add -s user dtek -- uvx ua-power-outage-mcp@latest` |
+| Codex | `codex mcp add dtek -- uvx ua-power-outage-mcp@latest` |
+| Antigravity CLI | `agy mcp add dtek uvx ua-power-outage-mcp@latest` |
+| opencode | `opencode mcp add --global dtek -- uvx ua-power-outage-mcp@latest` |
+
+With `@latest`, the server updates itself whenever the client starts it.
 
 Restart the client afterwards. If the first start times out while `uvx` downloads the package,
-run `uvx ua-power-outage-mcp </dev/null` once and restart the client again.
+run `uvx ua-power-outage-mcp@latest </dev/null` once and restart the client again.
 
 Most other MCP clients accept this JSON:
 
@@ -27,7 +29,7 @@ Most other MCP clients accept this JSON:
   "mcpServers": {
     "dtek": {
       "command": "uvx",
-      "args": ["ua-power-outage-mcp"]
+      "args": ["ua-power-outage-mcp@latest"]
     }
   }
 }
