@@ -1,14 +1,20 @@
 """MCP server for DTEK power outage schedules.
 
-dtek-*.com.ua rejects non-browser clients, so data comes from Yasno's public API
-(Kyiv, Dnipro) and the outage-data-ua GitHub mirror of DTEK (Kyiv oblast, Odesa).
+Schedules come from Yasno's public API (Kyiv, Dnipro) or DTEK's own sites (Kyiv oblast, Odesa).
+Outages at a specific house, such as repairs, come from DTEK.
 """
 
+import asyncio
+import base64
 import json
 import os
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -16,12 +22,19 @@ from mcp.server.fastmcp import FastMCP
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 YASNO = "https://app.yasno.ua/api/blackout-service/public/shutdowns"
-MIRROR = "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data"
 
 Region = Literal["kyiv", "dnipro", "dnipro-cek", "kyiv-region", "odesa"]
 YASNO_IDS = {"kyiv": (25, 902), "dnipro": (3, 301), "dnipro-cek": (3, 303)}
+DTEK_SITES = {
+    "kyiv": "https://www.dtek-kem.com.ua",
+    "dnipro": "https://www.dtek-dnem.com.ua",
+    "kyiv-region": "https://www.dtek-krem.com.ua",
+    "odesa": "https://www.dtek-oem.com.ua",
+}
+# DTEK sends the schedule only if the client's copy has a different timestamp.
+STALE = "01.01.2000 00:00"
 
-# Mirror hour codes -> (first half-hour, second half-hour)
+# DTEK hour codes -> (first half-hour, second half-hour)
 HALVES = {
     "yes": (None, None),
     "no": ("definite", "definite"),
@@ -39,8 +52,8 @@ INSTRUCTIONS = """\
 Power outage schedules for Kyiv, Kyiv oblast, Dnipro and Odesa. Which tool to use:
 - The user's own power, or a saved place or group: get_saved_outages (no list_places first)
 - Region and outage group known: get_outages
-- Address in kyiv, dnipro or dnipro-cek: find_group, then get_outages
-- Address in kyiv-region or odesa: ask the user for their group, then get_outages
+- Address: find_group, then get_outages
+- Repairs or emergency outages at an address (not dnipro-cek): find_group reports them
 """
 
 mcp = FastMCP("dtek", instructions=INSTRUCTIONS)
@@ -74,6 +87,39 @@ async def fetch(url: str, **params: Any) -> Any:
         return response.json()
 
 
+@asynccontextmanager
+async def dtek_session(region: str) -> AsyncIterator[Callable[..., Awaitable[dict]]]:
+    """Open a DTEK session and yield `call(method, fields, **params)`.
+
+    Only the HTML pages are behind a bot challenge. /ua/ajax needs just a Yii2 CSRF token,
+    which it issues in a cookie when it rejects a request without one.
+    """
+    async with httpx.AsyncClient(base_url=DTEK_SITES[region], timeout=20) as client:
+        client.headers["X-Requested-With"] = "XMLHttpRequest"
+        await client.post("/ua/ajax", data={"method": "getHomeNum"})
+        cookies = {c.name: unquote(c.value or "") for c in client.cookies.jar}
+        cookie = next((v for k, v in cookies.items() if k.startswith("_csrf")), "")
+        token = re.search(r'i:1;s:\d+:"([^"]+)"', cookie)
+        if not token:
+            raise ValueError("DTEK did not issue a CSRF token, try again later")
+        # Yii2 expects mask + (mask XOR token); a zero mask leaves the token as is.
+        raw = token[1].encode()
+        client.headers["X-CSRF-Token"] = base64.urlsafe_b64encode(bytes(len(raw)) + raw).decode()
+
+        async def call(method: str, fields: dict[str, str] | None = None, **params: str) -> dict:
+            form = {"method": method, **params}
+            for i, (name, value) in enumerate((fields or {}).items()):
+                form |= {f"data[{i}][name]": name, f"data[{i}][value]": value}
+            response = await client.post("/ua/ajax", data=form)
+            response.raise_for_status()
+            payload = response.json()
+            if not payload.get("result"):
+                raise ValueError(f"DTEK rejected {method}: {payload.get('text') or 'no reason'}")
+            return payload
+
+        yield call
+
+
 def merge(slots: list[tuple[datetime, datetime, str]]) -> list[tuple[datetime, datetime, str]]:
     merged: list[tuple[datetime, datetime, str]] = []
     for start, end, kind in sorted(slots):
@@ -105,9 +151,9 @@ def parse_yasno(group_data: dict) -> dict[date, dict]:
     return days
 
 
-def parse_mirror(fact: dict, group: str) -> dict[date, dict]:
+def parse_dtek(fact: dict, group: str) -> dict[date, dict]:
     days = {}
-    for timestamp, groups in fact["data"].items():
+    for timestamp, groups in (fact.get("data") or {}).items():
         hours = groups.get(f"GPV{group}")
         if hours is None:
             continue
@@ -121,6 +167,32 @@ def parse_mirror(fact: dict, group: str) -> dict[date, dict]:
                     slots.append((start, start + timedelta(minutes=30), kind))
         days[day] = {"status": "ScheduleApplies", "slots": merge(slots)}
     return days
+
+
+def dtek_time(text: str | None) -> str | None:
+    """Convert DTEK's "14:36 23.12.2026" or "23.12.2026 14:36" to "2026-12-23 14:36"."""
+    for layout in ("%H:%M %d.%m.%Y", "%d.%m.%Y %H:%M"):
+        try:
+            return f"{datetime.strptime((text or '').strip(), layout):%Y-%m-%d %H:%M}"
+        except ValueError:
+            continue
+    return None
+
+
+def parse_house(entry: dict | list[dict]) -> tuple[list[str], list[dict]]:
+    """Return a house's outage groups and the outages DTEK reports for it."""
+    records = entry if isinstance(entry, list) else [entry]
+    groups = [g.removeprefix("GPV") for r in records for g in r.get("sub_type_reason") or []]
+    outages = [
+        {
+            "reason": r.get("sub_type") or "not specified",
+            "from": dtek_time(r.get("start_date")),
+            "to": dtek_time(r.get("end_date")),
+        }
+        for r in records
+        if r.get("sub_type") or r.get("type")
+    ]
+    return list(dict.fromkeys(groups)), outages
 
 
 def current_state(days: dict[date, dict], now: datetime) -> dict:
@@ -150,6 +222,12 @@ def current_state(days: dict[date, dict], now: datetime) -> dict:
     return {"power": power, "next_change": f"{change:%Y-%m-%d %H:%M}"}
 
 
+def back_after(days: dict[date, dict], end: str | None) -> str | None:
+    """Return when power is due after a repair ends, which may be during a scheduled outage."""
+    state = current_state(days, datetime.fromisoformat(end)) if end else {}
+    return state["next_change"] if state.get("power") == "off" else end
+
+
 def render(days: dict[date, dict]) -> list[dict]:
     def clock(moment: datetime, day: date) -> str:
         return f"{moment:%H:%M}" if moment.date() == day else "24:00"
@@ -167,49 +245,102 @@ def render(days: dict[date, dict]) -> list[dict]:
     ]
 
 
+async def house_outages(
+    call: Callable[..., Awaitable[dict]], place: dict, **fields: str
+) -> tuple[dict, list[dict] | None]:
+    """Return DTEK's response for the street, and the outages at the house.
+
+    The outages are None if DTEK does not list the house, because they are then unknown.
+    """
+    address = {key: place[key] for key in ("city", "street") if key in place}
+    data = await call("getHomeNum", address | fields)
+    entry = (data.get("data") or {}).get(place["house"])
+    return data, parse_house(entry)[1] if entry else None
+
+
+async def yasno_repairs(region: str, place: dict) -> dict:
+    """Get DTEK's outages for a place whose schedule comes from Yasno. Never raises on failure."""
+    if region not in DTEK_SITES:
+        return {}
+    if "street" not in place:
+        return {"caveat": "Repairs are not included. Save the place by its address to see them."}
+    try:
+        async with dtek_session(region) as call:
+            return {"address_outages": (await house_outages(call, place))[1]}
+    except (httpx.HTTPError, ValueError) as error:
+        reason = str(error) or type(error).__name__
+        return {"address_outages": None, "caveat": f"Repairs are unknown, DTEK failed: {reason}"}
+
+
+async def yasno_outages(
+    region: str, group: str, place: dict
+) -> tuple[list[str], dict[date, dict], dict]:
+    region_id, dso_id = YASNO_IDS[region]
+    data, repairs = await asyncio.gather(
+        fetch(f"{YASNO}/regions/{region_id}/dsos/{dso_id}/planned-outages"),
+        yasno_repairs(region, place),
+    )
+    days = parse_yasno(data[group]) if group in data else {}
+    updated = data.get(group, {}).get("updatedOn")
+    return list(data), days, {"source": "yasno", "source_updated": updated, **repairs}
+
+
+async def dtek_outages(
+    region: str, group: str, place: dict
+) -> tuple[list[str], dict[date, dict], dict]:
+    extra: dict[str, Any] = {"source": "dtek"}
+    async with dtek_session(region) as call:
+        if "street" in place:
+            data, extra["address_outages"] = await house_outages(call, place, updateFact=STALE)
+        else:
+            data = await call("checkDisconUpdate", update=STALE)
+            extra["caveat"] = "Repairs and emergency shutdowns are reported only for an address."
+    fact = data.get("fact") or {}
+    names = (data.get("preset") or {}).get("sch_names") or {}
+    extra["source_updated"] = dtek_time(fact.get("update"))
+    available = [name.removeprefix("GPV") for name in names]
+    return available or [group], parse_dtek(fact, group), extra
+
+
+async def look_up(region: str, group: str, place: dict | None = None) -> dict:
+    group = group.strip()
+    get = yasno_outages if region in YASNO_IDS else dtek_outages
+    available, days, extra = await get(region, group, place or {})
+    if group not in available:
+        raise ValueError(f"Unknown group {group!r} in {region}. Available: {', '.join(available)}")
+
+    now = datetime.now(KYIV_TZ).replace(tzinfo=None)
+    checked_at = f"{now:%Y-%m-%d %H:%M}"
+    state = current_state(days, now)
+    active = [o for o in extra.get("address_outages") or [] if (o["from"] or "") <= checked_at]
+    if active:
+        last = max(active, key=lambda o: o["to"] or "")
+        state = {
+            "power": "off",
+            "reason": last["reason"],
+            "expected_back": back_after(days, last["to"]),
+        }
+    return {
+        "region": region,
+        "group": group,
+        "checked_at": checked_at,
+        "now": state,
+        "days": render(days),
+        **extra,
+    }
+
+
 @mcp.tool()
 async def get_outages(region: Region, group: str) -> dict:
     """Get the DTEK outage schedule (today, and tomorrow once published) and the scheduled state now.
 
     Regions: kyiv (city), kyiv-region (oblast), odesa, dnipro (DTEK), dnipro-cek (CEK grid).
-    `group` is the outage queue, e.g. "1.1". For kyiv/dnipro, find_group resolves it from an address.
+    `group` is the outage queue, e.g. "1.1"; find_group resolves it from an address.
     Times are Kyiv local. This is the plan, not live grid telemetry: status "EmergencyShutdowns"
     means the schedule does not apply. Status "WaitingForSchedule" means not published yet,
     not that there are no outages. For the user's own places, use get_saved_outages instead.
     """
-    group = group.strip()
-    extra = {}
-    if region in YASNO_IDS:
-        region_id, dso_id = YASNO_IDS[region]
-        data = await fetch(f"{YASNO}/regions/{region_id}/dsos/{dso_id}/planned-outages")
-        available = list(data)
-        days = parse_yasno(data[group]) if group in data else {}
-        updated = data.get(group, {}).get("updatedOn")
-        source = "yasno"
-    else:
-        data = await fetch(f"{MIRROR}/{region}.json")
-        available = [name.removeprefix("GPV") for name in data["preset"]["sch_names"]]
-        days = parse_mirror(data["fact"], group)
-        updated = data["lastUpdated"]
-        source = "outage-data-ua"
-        extra = {
-            "dtek_notice": (data.get("attention") or {}).get("text"),
-            "caveat": "This source does not report emergency shutdowns.",
-        }
-    if group not in available:
-        raise ValueError(f"Unknown group {group!r} in {region}. Available: {', '.join(available)}")
-
-    now = datetime.now(KYIV_TZ).replace(tzinfo=None)
-    return {
-        "region": region,
-        "group": group,
-        "checked_at": f"{now:%Y-%m-%d %H:%M}",
-        "now": current_state(days, now),
-        "days": render(days),
-        "source": source,
-        "source_updated": updated,
-        **extra,
-    }
+    return await look_up(region, group)
 
 
 def pick(items: list[dict], query: str, what: str) -> dict:
@@ -229,28 +360,67 @@ def pick(items: list[dict], query: str, what: str) -> dict:
     raise ValueError(f"Several {what} options match {query!r}, be more specific: {names}")
 
 
+def search(names: Iterable[str], query: str, what: str) -> str:
+    """Pick the one name that matches `query` from a full DTEK list."""
+    originals = {" ".join(name.split()): name for name in names}
+    query = " ".join(query.split())
+    items = [{"value": n} for n in originals if query.casefold() in n.casefold()]
+    return originals[pick(items, query, what)["value"]]
+
+
+def house_key(house: str) -> str:
+    """Reduce a house number to the part that Yasno and DTEK spell alike.
+
+    Yasno's "12А ввод 2" (a feed into the building) is "12/А" at DTEK.
+    """
+    key = re.sub(r"ввод\d+$", "", "".join(house.split()).casefold())
+    return re.sub(r"/(?=\D)", "", key)
+
+
+async def dtek_address(region: str, street: str, house: str, city: str | None) -> dict:
+    """Resolve an address on DTEK's site to its exact names, groups and current outages."""
+    async with dtek_session(region) as call:
+        streets = (await call("getStreets"))["streets"]
+        place = {}
+        if isinstance(streets, dict):
+            place["city"] = search(streets, city or "", "city")
+            streets = streets[place["city"]]
+        place["street"] = search(streets, street, "street")
+        houses = (await call("getHomeNum", place)).get("data") or {}
+    same = [h for h in houses if house_key(h) == house_key(house)]
+    place["house"] = same[0] if len(same) == 1 else search(houses, house, "house")
+    groups, outages = parse_house(houses[place["house"]])
+    return {**place, "groups": groups, "address_outages": outages}
+
+
 @mcp.tool()
 async def find_group(
-    region: Literal["kyiv", "dnipro", "dnipro-cek"],
+    region: Region,
     street: str,
     house: str,
     city: str | None = None,
 ) -> dict:
     """Resolve an address to its outage group. Names must be in Ukrainian, e.g. "Хрещатик", "36".
 
-    `city` is required for dnipro and dnipro-cek. The address is sent to Yasno's API.
-    kyiv-region and odesa have no address lookup: ask the user for their group.
+    `city` is required everywhere except kyiv. The address is sent to Yasno (kyiv, dnipro,
+    dnipro-cek), and its city and street to DTEK (all but dnipro-cek). In kyiv-region and odesa
+    a house can have several `groups`: ask the user which one is theirs. `address_outages` lists
+    repairs and emergency outages at the house; null means unknown.
     """
+    if region != "kyiv" and not city:
+        raise ValueError(f"city is required for {region}")
+    if region not in YASNO_IDS:
+        found = await dtek_address(region, street, house, city)
+        address = ", ".join(found[key] for key in ("city", "street", "house"))
+        return {"region": region, "address": address, **found}
     region_id, dso_id = YASNO_IDS[region]
     base = {"regionId": region_id, "dsoId": dso_id}
     address = []
-    if region != "kyiv":
-        if not city:
-            raise ValueError(f"city is required for {region}")
+    if city and region != "kyiv":
         cities = await fetch(f"{YASNO}/addresses/v2/cities", **base, query=city)
-        found = pick(cities, city, "city")
-        base["cityId"] = found["id"]
-        address.append(found["value"])
+        found_city = pick(cities, city, "city")
+        base["cityId"] = found_city["id"]
+        address.append(found_city["value"])
 
     streets = await fetch(f"{YASNO}/addresses/v2/streets", **base, query=street)
     found_street = pick(streets, street, "street")
@@ -259,11 +429,19 @@ async def find_group(
     found_house = pick(houses, house, "house")
     result = await fetch(f"{YASNO}/addresses/v2/group", **base, houseId=found_house["id"])
     address += [found_street["value"], found_house["value"]]
-    return {
+    place = {
         "region": region,
         "address": ", ".join(address),
         "group": f"{result['group']}.{result['subgroup']}",
     }
+    if region in DTEK_SITES:
+        try:
+            found = await dtek_address(region, address[-2], address[-1], address[0])
+            del found["groups"]
+        except (httpx.HTTPError, ValueError):
+            found = {"address_outages": None}
+        place |= found
+    return place
 
 
 # Claude Code defers MCP tools behind a search step unless they are marked like this.
@@ -272,7 +450,9 @@ async def get_saved_outages(name: str | None = None) -> dict[str, dict]:
     """Get outages for the user's saved places: one by name, or all of them if name is omitted.
 
     A group name such as "family" returns every place saved as "family/...".
-    Use this for "when is my power off?". Results have the same format as get_outages.
+    Use this for "when is my power off?". Results have the same format as get_outages, plus
+    `address_outages` (repairs, emergency outages) for places saved by address. If one is active,
+    `now` reflects it instead of the schedule. Null means unknown, not that there are none.
     """
     places = load_places()
     if not places:
@@ -282,7 +462,7 @@ async def get_saved_outages(name: str | None = None) -> dict[str, dict]:
     results = {}
     for key, place in places.items():
         try:
-            outages = await get_outages(place["region"], place["group"])
+            outages = await look_up(place["region"], place["group"], place)
         except (httpx.HTTPError, ValueError) as error:
             outages = {"error": str(error) or type(error).__name__}
         results[key] = {"address": place.get("address"), **outages}
@@ -301,18 +481,24 @@ async def save_place(
     """Save a place under a short name such as "home", replacing any place with that name.
 
     Use "group/name", such as "family/mom", to look up several places together.
-    Give either `group`, or `street` and `house` (kyiv, dnipro, dnipro-cek only; see find_group).
+    Give either `group`, or `street` and `house` (see find_group). Prefer the address:
+    it also reports repairs. Add `group` to it if the house has several.
     """
     key = name.strip().casefold()
     if not key:
         raise ValueError("name must not be empty")
-    if group:
+    if street and house:
+        place = await find_group(region, street, house, city)
+        place.pop("address_outages", None)
+        groups = place.pop("groups") if "groups" in place else [place["group"]]
+        if group is None and len(groups) == 1:
+            group = groups[0]
+        if group is None or group.strip() not in groups:
+            raise ValueError(f"Pass the house's group, one of: {', '.join(groups) or 'none'}")
+        place["group"] = group.strip()
+    elif group:
         checked = await get_outages(region, group)
         place = {"region": region, "group": checked["group"]}
-    elif region not in YASNO_IDS:
-        raise ValueError(f"{region} has no address lookup: give the group")
-    elif street and house:
-        place = await find_group(region, street, house, city)
     else:
         raise ValueError("Give either group, or street and house")
     places = load_places()

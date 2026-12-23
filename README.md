@@ -47,6 +47,7 @@ Some clients look up a tool's definition before calling it. Claude Code needs no
 
 - "Save Хрещатик 36 in Kyiv as home"
 - "Save dacha: Odesa, group 2.1"
+- "Save вул. Дерибасівська 1, Одеса as work"
 - "Save Хрещатик 22 in Kyiv as family/mom"
 - "When is my power off?"
 - "Does my family have power?" covers every place saved as `family/...`
@@ -62,21 +63,28 @@ Some clients look up a tool's definition before calling it. Claude Code needs no
 
 | Region | Source | Address lookup |
 |---|---|---|
-| `kyiv`, `dnipro`, `dnipro-cek` | Yasno API | Yes, in Ukrainian |
-| `kyiv-region`, `odesa` | [outage-data-ua](https://github.com/uapowerguardkit/outage-data-ua) | No, use your group number |
+| `kyiv`, `dnipro` | Yasno API, repairs from the DTEK website | Yes, in Ukrainian |
+| `dnipro-cek` | Yasno API, no repairs | Yes, in Ukrainian |
+| `kyiv-region`, `odesa` | DTEK website | Yes, in Ukrainian |
+
+A place saved by address also reports repairs and emergency outages at that house, with DTEK's
+estimated end time. Places saved by group, or by version 0.1.3 and older, get the schedule only:
+save them again by address to add repairs.
 
 ## Limits
 
 - It reports the published schedule, not whether a house actually has power.
-- Emergency shutdowns are reported only for the Yasno regions.
-- The Yasno API is undocumented and can change without notice.
+- In `kyiv-region` and `odesa`, emergency shutdowns are reported only for places saved by address.
+- The Yasno and DTEK APIs are undocumented and can change without notice.
 - The group is saved with a place and does not refresh itself. Save the place again if it changes.
 
 ## Privacy
 
 Saved places stay on your machine in `~/.config/dtek-mcp/places.json`, readable only by you.
 All MCP clients on the machine share this file, and whichever client you use sends the places it reads to its AI provider.
-Looking up an address sends it to Yasno.
+Looking up an address sends it to Yasno, except in `kyiv-region` and `odesa`.
+Everywhere but `dnipro-cek`, the city and street also go to DTEK, on lookup and on every check of
+a place saved by address. The house number is never sent to DTEK.
 
 ## Develop
 
