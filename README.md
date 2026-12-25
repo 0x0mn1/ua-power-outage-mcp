@@ -65,13 +65,20 @@ Some clients look up a tool's definition before calling it. Claude Code needs no
 
 | Region | Source | Address lookup |
 |---|---|---|
-| `kyiv`, `dnipro` | Yasno API, repairs from the DTEK website | Yes, in Ukrainian |
+| `kyiv`, `dnipro` | DTEK website, general status from the Yasno API | Yes, in Ukrainian |
 | `dnipro-cek` | Yasno API, no repairs | Yes, in Ukrainian |
 | `kyiv-region`, `odesa` | DTEK website | Yes, in Ukrainian |
 
 A place saved by address also reports repairs and emergency outages at that house, with DTEK's
 estimated end time. Places saved by group, or by version 0.1.3 and older, get the schedule only:
 save them again by address to add repairs.
+
+During emergency shutdowns Yasno drops the schedule, but outages may still follow DTEK's. In `kyiv`
+and `dnipro` you get both: DTEK's times, and Yasno's status with a warning. If DTEK has no schedule
+for a day or is down, Yasno's is used.
+
+If several power lines feed a house, save it with the other lines' groups in `extra_groups`. Each
+line is then reported separately.
 
 ## Limits
 

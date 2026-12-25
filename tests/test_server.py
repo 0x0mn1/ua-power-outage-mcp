@@ -125,7 +125,12 @@ def test_house_can_have_several_records_and_groups():
     groups, outages = parse_house([QUIET, REPAIR])
     assert groups == ["1.1", "5.2"]
     assert outages == [
-        {"reason": "Аварійні ремонтні роботи", "from": "2020-12-23 06:36", "to": "2099-12-23 14:36"}
+        {
+            "reason": "Аварійні ремонтні роботи",
+            "from": "2020-12-23 06:36",
+            "to": "2099-12-23 14:36",
+            "groups": ["5.2"],
+        }
     ]
 
 
@@ -152,7 +157,7 @@ def test_yasno_place_gets_repairs_from_dtek(dtek, tmp_path, monkeypatch):
     assert (saved["address"], saved["group"]) == ("вул. Хрещатик, 12А ввод 2", "5.2")
     assert (saved["street"], saved["house"]) == ("вул.  Хрещатик", "12/А")
     result = asyncio.run(server.get_saved_outages("home"))["home"]
-    assert (result["source"], result["now"]["power"]) == ("yasno", "off")
+    assert result["now"]["power"] == "off"
     assert result["now"]["expected_back"] == "2099-12-23 14:36"
 
 
@@ -165,6 +170,52 @@ def test_yasno_schedule_survives_a_dtek_failure(dtek, tmp_path, monkeypatch):
     assert "DTEK failed" in result["caveat"]
     assert result["days"][0]["status"] == "EmergencyShutdowns"
     asyncio.run(server.save_place("new", "kyiv", street="Хрещатик", house="12А"))
+
+
+NOW = datetime(2026, 12, 22, 20)
+YASNO_EMERGENCY = {
+    "today": {"date": "2026-12-22T00:00:00+02:00", "status": "EmergencyShutdowns", "slots": []},
+    "tomorrow": {"date": "2026-12-23T00:00:00+02:00", "status": "EmergencyShutdowns", "slots": []},
+    "updatedOn": "x",
+}
+
+
+def dtek_days(*off_hours):
+    hours = {str(h): "no" if h in off_hours else "yes" for h in range(1, 25)}
+    return parse_dtek({"data": {"1797890400": {"GPV5.2": hours}}}, "5.2")
+
+
+def test_emergency_shows_the_dtek_schedule_and_the_yasno_status():
+    line = server.line_state("5.2", dtek_days(21, 22), YASNO_EMERGENCY, [], NOW)
+    assert (line["now"]["power"], line["now"]["next_change"]) == ("off", "2026-12-22 22:00")
+    assert "Emergency" in line["now"]["warning"]
+    assert set(line["general_status"]["days"].values()) == {"EmergencyShutdowns"}
+    assert [(d["source"], d["status"]) for d in line["days"]] == [
+        ("dtek", "ScheduleApplies"), ("yasno", "EmergencyShutdowns")
+    ]
+
+
+def test_emergency_without_a_dtek_schedule_is_unknown():
+    now = server.line_state("5.2", {}, YASNO_EMERGENCY, [], NOW)["now"]
+    assert now == {"power": "unknown", "reason": "EmergencyShutdowns"}
+
+
+def test_dtek_schedule_wins_over_yasno():
+    raw = {"today": {"date": "2026-12-22T00:00:00+02:00", "status": "ScheduleApplies", "slots": []}}
+    line = server.line_state("5.2", dtek_days(21), raw, [], NOW)
+    assert line["now"] == {"power": "off", "next_change": "2026-12-22 21:00"}
+
+
+def test_place_with_two_lines_reports_both(dtek, tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "PLACES_FILE", tmp_path / "places.json")
+    address = {"street": "Хрещатик", "house": "12А"}
+    asyncio.run(server.save_place("home", "kyiv", **address, extra_groups=["1.1"]))
+    result = asyncio.run(server.get_saved_outages("home"))["home"]
+    # The repair names only 5.2, so the other line keeps its scheduled state.
+    assert [(n["group"], n["now"]["power"]) for n in result["lines"]] == [("5.2", "off"), ("1.1", "unknown")]
+    with pytest.raises(ValueError, match="Unknown group"):
+        asyncio.run(server.save_place("home", "kyiv", **address, extra_groups=["9.9"]))
+    assert server.load_places()["home"]["extra_groups"] == ["1.1"]
 
 
 def test_house_key():
@@ -183,7 +234,7 @@ def test_house_with_several_groups_needs_a_choice(dtek, tmp_path, monkeypatch):
 
 def test_dtek_group_without_address(dtek):
     result = asyncio.run(server.get_outages("odesa", "1.1"))
-    assert result["source_updated"] == "2026-12-23 09:24"
+    assert result["dtek_updated"] == "2026-12-23 09:24"
     assert result["now"]["power"] == "unknown"
     with pytest.raises(ValueError, match="Unknown group"):
         asyncio.run(server.get_outages("odesa", "9.9"))

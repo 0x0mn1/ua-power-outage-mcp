@@ -1,7 +1,7 @@
 """MCP server for DTEK power outage schedules.
 
-Schedules come from Yasno's public API (Kyiv, Dnipro) or DTEK's own sites (Kyiv oblast, Odesa).
-Outages at a specific house, such as repairs, come from DTEK.
+Schedules and outages at a specific house come from DTEK's own sites. Yasno's public API adds the
+general status, such as emergency shutdowns, and the schedule where DTEK has none.
 """
 
 import asyncio
@@ -147,7 +147,7 @@ def parse_yasno(group_data: dict) -> dict[date, dict]:
             for s in raw["slots"]
             if s["type"] != "NotPlanned"
         ]
-        days[day] = {"status": raw["status"], "slots": merge(slots)}
+        days[day] = {"status": raw["status"], "source": "yasno", "slots": merge(slots)}
     return days
 
 
@@ -165,7 +165,7 @@ def parse_dtek(fact: dict, group: str) -> dict[date, dict]:
                 if kind:
                     start = midnight + timedelta(hours=int(hour) - 1, minutes=30 * half)
                     slots.append((start, start + timedelta(minutes=30), kind))
-        days[day] = {"status": "ScheduleApplies", "slots": merge(slots)}
+        days[day] = {"status": "ScheduleApplies", "source": "dtek", "slots": merge(slots)}
     return days
 
 
@@ -188,6 +188,7 @@ def parse_house(entry: dict | list[dict]) -> tuple[list[str], list[dict]]:
             "reason": r.get("sub_type") or "not specified",
             "from": dtek_time(r.get("start_date")),
             "to": dtek_time(r.get("end_date")),
+            "groups": [g.removeprefix("GPV") for g in r.get("sub_type_reason") or []],
         }
         for r in records
         if r.get("sub_type") or r.get("type")
@@ -236,6 +237,7 @@ def render(days: dict[date, dict]) -> list[dict]:
         {
             "date": day.isoformat(),
             "status": info["status"],
+            "source": info["source"],
             "outages": [
                 {"from": clock(start, day), "to": clock(end, day), "type": kind}
                 for start, end, kind in info["slots"]
@@ -258,76 +260,101 @@ async def house_outages(
     return data, parse_house(entry)[1] if entry else None
 
 
-async def yasno_repairs(region: str, place: dict) -> dict:
-    """Get DTEK's outages for a place whose schedule comes from Yasno. Never raises on failure."""
-    if region not in DTEK_SITES:
-        return {}
-    if "street" not in place:
-        return {"caveat": "Repairs are not included. Save the place by its address to see them."}
-    try:
-        async with dtek_session(region) as call:
-            return {"address_outages": (await house_outages(call, place))[1]}
-    except (httpx.HTTPError, ValueError) as error:
-        reason = str(error) or type(error).__name__
-        return {"address_outages": None, "caveat": f"Repairs are unknown, DTEK failed: {reason}"}
-
-
-async def yasno_outages(
-    region: str, group: str, place: dict
-) -> tuple[list[str], dict[date, dict], dict]:
+async def yasno_data(region: str) -> dict[str, dict]:
     region_id, dso_id = YASNO_IDS[region]
-    data, repairs = await asyncio.gather(
-        fetch(f"{YASNO}/regions/{region_id}/dsos/{dso_id}/planned-outages"),
-        yasno_repairs(region, place),
-    )
-    days = parse_yasno(data[group]) if group in data else {}
-    updated = data.get(group, {}).get("updatedOn")
-    return list(data), days, {"source": "yasno", "source_updated": updated, **repairs}
+    return await fetch(f"{YASNO}/regions/{region_id}/dsos/{dso_id}/planned-outages")
 
 
-async def dtek_outages(
-    region: str, group: str, place: dict
-) -> tuple[list[str], dict[date, dict], dict]:
-    extra: dict[str, Any] = {"source": "dtek"}
+async def dtek_data(region: str, place: dict) -> tuple[dict, dict]:
+    """Return DTEK's schedule response and the result fields that apply to the whole place."""
     async with dtek_session(region) as call:
         if "street" in place:
-            data, extra["address_outages"] = await house_outages(call, place, updateFact=STALE)
-        else:
-            data = await call("checkDisconUpdate", update=STALE)
-            extra["caveat"] = "Repairs and emergency shutdowns are reported only for an address."
-    fact = data.get("fact") or {}
-    names = (data.get("preset") or {}).get("sch_names") or {}
-    extra["source_updated"] = dtek_time(fact.get("update"))
-    available = [name.removeprefix("GPV") for name in names]
-    return available or [group], parse_dtek(fact, group), extra
+            data, outages = await house_outages(call, place, updateFact=STALE)
+            return data, {"address_outages": outages}
+        data = await call("checkDisconUpdate", update=STALE)
+    missing = "Repairs are" if region in YASNO_IDS else "Repairs and emergency shutdowns are"
+    return data, {"caveat": f"{missing} reported only for an address."}
 
 
-async def look_up(region: str, group: str, place: dict | None = None) -> dict:
-    group = group.strip()
-    get = yasno_outages if region in YASNO_IDS else dtek_outages
-    available, days, extra = await get(region, group, place or {})
-    if group not in available:
-        raise ValueError(f"Unknown group {group!r} in {region}. Available: {', '.join(available)}")
+async def attempt(request: Awaitable[Any]) -> tuple[Any, str | None]:
+    """Return the result, or why it failed, so that one source can fail without the other."""
+    try:
+        return await request, None
+    except (httpx.HTTPError, ValueError) as error:
+        return None, str(error) or type(error).__name__
 
-    now = datetime.now(KYIV_TZ).replace(tzinfo=None)
-    checked_at = f"{now:%Y-%m-%d %H:%M}"
+
+async def nothing() -> None:
+    return None
+
+
+def line_state(
+    group: str, dtek: dict[date, dict], yasno: dict | None, outages: list[dict], now: datetime
+) -> dict:
+    """Describe one power line: its state now, Yasno's general status and the schedule."""
+    general = parse_yasno(yasno) if yasno else {}
+    days = general | dtek
     state = current_state(days, now)
-    active = [o for o in extra.get("address_outages") or [] if (o["from"] or "") <= checked_at]
-    if active:
-        last = max(active, key=lambda o: o["to"] or "")
+    emergency = general.get(now.date(), {}).get("status") == "EmergencyShutdowns"
+    if emergency and state["power"] != "unknown":
+        state["warning"] = "Emergency shutdowns are in effect, DTEK's schedule may not be followed."
+    if outages:
+        last = max(outages, key=lambda o: o["to"] or "")
         state = {
             "power": "off",
             "reason": last["reason"],
             "expected_back": back_after(days, last["to"]),
         }
-    return {
-        "region": region,
-        "group": group,
-        "checked_at": checked_at,
-        "now": state,
-        "days": render(days),
-        **extra,
-    }
+    line: dict[str, Any] = {"group": group, "now": state}
+    if yasno:
+        line["general_status"] = {
+            "source": "yasno",
+            "source_updated": yasno.get("updatedOn"),
+            "days": {day.isoformat(): info["status"] for day, info in sorted(general.items())},
+        }
+    return line | {"days": render(days)}
+
+
+async def look_up(region: str, group: str, place: dict | None = None) -> dict:
+    place = place or {}
+    groups = list(dict.fromkeys(g.strip() for g in [group, *place.get("extra_groups", [])]))
+    (dtek, dtek_error), (yasno, yasno_error) = await asyncio.gather(
+        attempt(dtek_data(region, place) if region in DTEK_SITES else nothing()),
+        attempt(yasno_data(region) if region in YASNO_IDS else nothing()),
+    )
+    if dtek is None and yasno is None:
+        raise ValueError(dtek_error or yasno_error)
+
+    data, extra = dtek or ({}, {})
+    fact = data.get("fact") or {}
+    names = (data.get("preset") or {}).get("sch_names") or {}
+    available = list(dict.fromkeys([*(n.removeprefix("GPV") for n in names), *(yasno or {})]))
+    for name in groups:
+        if available and name not in available:
+            raise ValueError(f"Unknown group {name!r} in {region}. Available: {', '.join(available)}")
+
+    caveats = [extra.pop("caveat")] if "caveat" in extra else []
+    if dtek_error:
+        extra["address_outages"] = None
+        caveats.append(f"DTEK failed, so repairs are unknown and the schedule is Yasno's: {dtek_error}")
+    if yasno_error:
+        caveats.append(f"Emergency status is unknown, Yasno failed: {yasno_error}")
+
+    now = datetime.now(KYIV_TZ).replace(tzinfo=None)
+    checked_at = f"{now:%Y-%m-%d %H:%M}"
+    active = [o for o in extra.get("address_outages") or [] if (o["from"] or "") <= checked_at]
+    lines = []
+    for name in groups:
+        # With several lines, an outage that names its groups affects only those.
+        own = [o for o in active if len(groups) == 1 or not o["groups"] or name in o["groups"]]
+        lines.append(line_state(name, parse_dtek(fact, name), (yasno or {}).get(name), own, now))
+    result = {"region": region, "checked_at": checked_at}
+    result |= lines[0] if len(lines) == 1 else {"lines": lines}
+    if dtek:
+        result["dtek_updated"] = dtek_time(fact.get("update"))
+    if caveats:
+        extra["caveat"] = " ".join(caveats)
+    return result | extra
 
 
 @mcp.tool()
@@ -336,9 +363,10 @@ async def get_outages(region: Region, group: str) -> dict:
 
     Regions: kyiv (city), kyiv-region (oblast), odesa, dnipro (DTEK), dnipro-cek (CEK grid).
     `group` is the outage queue, e.g. "1.1"; find_group resolves it from an address.
-    Times are Kyiv local. This is the plan, not live grid telemetry: status "EmergencyShutdowns"
-    means the schedule does not apply. Status "WaitingForSchedule" means not published yet,
-    not that there are no outages. For the user's own places, use get_saved_outages instead.
+    Times are Kyiv local. This is the plan, not live grid telemetry. `days` is DTEK's schedule,
+    or Yasno's for a day DTEK lacks; `general_status` is Yasno's. If that is "EmergencyShutdowns",
+    DTEK's times may or may not be followed: report both. "WaitingForSchedule" means not published
+    yet, not that there are no outages. For the user's own places, use get_saved_outages instead.
     """
     return await look_up(region, group)
 
@@ -453,6 +481,7 @@ async def get_saved_outages(name: str | None = None) -> dict[str, dict]:
     Use this for "when is my power off?". Results have the same format as get_outages, plus
     `address_outages` (repairs, emergency outages) for places saved by address. If one is active,
     `now` reflects it instead of the schedule. Null means unknown, not that there are none.
+    A place fed by several power lines has `lines`, one entry per group: report every line.
     """
     places = load_places()
     if not places:
@@ -477,12 +506,14 @@ async def save_place(
     street: str | None = None,
     house: str | None = None,
     city: str | None = None,
+    extra_groups: list[str] | None = None,
 ) -> dict:
     """Save a place under a short name such as "home", replacing any place with that name.
 
     Use "group/name", such as "family/mom", to look up several places together.
     Give either `group`, or `street` and `house` (see find_group). Prefer the address:
-    it also reports repairs. Add `group` to it if the house has several.
+    it also reports repairs. Add `group` to it if the house has several. If more power lines feed
+    the house, pass their groups as `extra_groups`, even if DTEK does not list them for it.
     """
     key = name.strip().casefold()
     if not key:
@@ -501,6 +532,10 @@ async def save_place(
         place = {"region": region, "group": checked["group"]}
     else:
         raise ValueError("Give either group, or street and house")
+    extra = {g.strip() for g in extra_groups or []} - {place["group"]}
+    if extra:
+        place["extra_groups"] = sorted(extra)
+        await look_up(region, place["group"], place)  # rejects unknown groups
     places = load_places()
     places[key] = place
     store_places(places)
